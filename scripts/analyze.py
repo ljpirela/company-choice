@@ -2,7 +2,13 @@ import csv
 import os
 import sys
 
-from incidents_core import (
+# Añade la carpeta packages/ del monorepo a las rutas donde Python busca
+# módulos, para poder importar el paquete compartido incidents_core.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PACKAGES_DIR = os.path.join(SCRIPT_DIR, "..", "packages")
+sys.path.insert(0, PACKAGES_DIR)
+
+from incidents_core.analysis import (
     INVALID_RULES,
     RESULT_FIELDS,
     analyze_records,
