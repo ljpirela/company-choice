@@ -134,3 +134,95 @@ services/api/
 └── tests/                      # Pruebas unitarias por capa (servicios y endpoints)
     ├── __init__.py
     └── ...
+```
+---
+
+## 5. Organización de Routers y Endpoints
+
+Cada dominio de negocio tiene su propio archivo en `routers/` con un `APIRouter` que define un `prefix` y unos `tags` propios. `main.py` solo los registra con `app.include_router(...)`. Todas las rutas se versionan bajo `/api/v1` para poder cambiar contratos en el futuro (`/api/v2`) sin romper los frontends existentes.
+
+| Router | Prefijo | Ejemplos de endpoints | Área de TrackFlow |
+| :--- | :--- | :--- | :--- |
+| `health.py` | `/api/v1/health` | `GET /` | Tecnología (monitorización) |
+| `inventory.py` | `/api/v1/inventory` | `GET /skus/{sku}`, `GET /warehouses/{warehouse_id}/stock` | Operaciones de Almacén |
+| `shipments.py` | `/api/v1/shipments` | `GET /{tracking_id}`, `POST /` | Última Milla |
+| `carriers.py` | `/api/v1/carriers` | `GET /`, `POST /recommendations` | Gestión de Transportistas |
+| `returns.py` | `/api/v1/returns` | `POST /`, `PATCH /{return_id}` | Logística Inversa |
+| `tickets.py` | `/api/v1/tickets` | `GET /`, `POST /` | Experiencia del Cliente |
+| `clients.py` | `/api/v1/clients` | `GET /{client_id}`, `GET /{client_id}/health` | Comercial |
+| `talent.py` | `/api/v1/talent` | `GET /records`, `POST /records/{id}/notes` | Personas |
+| `reports.py` | `/api/v1/reports` | `GET /kpis?country=ES` | Dirección Ejecutiva |
+
+**Criterios aplicados:**
+
+- **Sustantivos, no verbos:** `/shipments`, no `/getShipments`.
+- **Método HTTP según la acción:** `GET` para leer, `POST` para crear, `PATCH` para actualizar una parte y `DELETE` para eliminar.
+- **Parámetros de ruta** para identificar un recurso (`/shipments/{tracking_id}`) y **cadenas de consulta** para filtrar (`/reports/kpis?country=US`). Así el filtro por país (EE. UU. / España) es uniforme en toda la API.
+- **Códigos de estado correctos:** `404` si no existe el recurso y `422` si los datos no cumplen el schema Pydantic. Nunca se devuelve un `200` con un mensaje de error.
+
+---
+
+## 6. Frontend y Backend como Sistemas Separados
+
+### 6.1 Organización en el monorepo
+
+El frontend y el backend viven en el **mismo repositorio**, pero son **aplicaciones independientes**, cada una con sus dependencias, su forma de ejecutarse y su despliegue:
+
+```text
+company-choice/
+├── uis/                          # FRONTENDS (Next.js / HTML)
+│   ├── website/                  # Sitio corporativo público
+│   └── talent-pipeline-tracker/  # App interna de Personas (Next.js)
+├── services/
+│   └── api/                      # BACKEND (FastAPI + uv)
+└── packages/shared/              # Tipos compartidos de TypeScript
+```
+
+- El frontend **nunca importa código Python** y el backend **nunca importa código del frontend**. Su única conexión es **HTTP + JSON**.
+- En desarrollo se ejecutan como dos procesos separados: el frontend en `http://localhost:3000` (`npm run dev`) y la API en `http://localhost:8000` (`uv run uvicorn app.main:app --reload`).
+- Elegimos el monorepo en lugar de repositorios separados porque el equipo es de 7 personas y así un cambio de contrato (por ejemplo, un campo nuevo en un envío) se revisa en un solo Pull Request que toca el backend y el frontend a la vez.
+
+### 6.2 Comunicación por API
+
+1. El frontend hace una petición HTTP (`fetch`) a la API, por ejemplo `GET {API_URL}/api/v1/shipments/{tracking_id}`.
+2. El **router** valida la entrada con un schema Pydantic y llama al **service**.
+3. El service aplica la regla de negocio y usa el **repository** para obtener los datos.
+4. El router devuelve JSON con la forma definida en `schemas/`.
+
+**El contrato entre ambos sistemas son los schemas Pydantic.** FastAPI los publica automáticamente en `/docs` (Swagger UI), y ahí el equipo de frontend puede consultar qué enviar y qué va a recibir. Los tipos de TypeScript equivalentes viven en `packages/shared/types/` para que todas las apps de `uis/` usen las mismas formas de datos.
+
+**Caso real del monorepo:** `uis/talent-pipeline-tracker/services/api.ts` ya obtiene la URL base de la variable `NEXT_PUBLIC_API_URL`. Si no la encuentra, usa la API del playground de 4Geeks (`/records`, `/records/{id}/notes`). Para migrarlo a nuestra API, el router `talent.py` mantendrá ese mismo contrato (mismas rutas y mismos campos JSON), y bastará con cambiar la variable a `http://localhost:8000/api/v1/talent`, **sin tocar el código del frontend**.
+
+### 6.3 CORS
+
+Como el frontend (`localhost:3000`) y la API (`localhost:8000`) tienen **orígenes distintos**, el navegador bloquea las peticiones si el backend no las autoriza explícitamente. Por eso `app/main.py` registrará el `CORSMiddleware` de FastAPI con una **lista blanca de orígenes**:
+
+- **Desarrollo:** `http://localhost:3000`.
+- **Producción:** solo los dominios reales de los frontends (sitio web, backoffice, portal público de seguimiento).
+- **No se usará `allow_origins=["*"]`**. Abrir la API a cualquier origen permitiría que cualquier web consultara datos de clientes, envíos o empleados.
+- La lista de orígenes **no se escribe en el código**: se lee de la variable de entorno `CORS_ORIGINS` desde `core/config.py`. Así podemos tener orígenes distintos por entorno sin cambiar el código.
+
+### 6.4 Variables de entorno
+
+Cada sistema tiene su propio archivo `.env` (que **nunca** se sube a Git) y un `.env.example` (que **sí** se sube y documenta qué variables hacen falta, sin valores secretos):
+
+| Sistema | Archivo | Variables principales |
+| :--- | :--- | :--- |
+| Backend | `services/api/.env` | `ENVIRONMENT`, `DATABASE_URL`, `CORS_ORIGINS`, claves de las APIs de transportistas (`UPS_API_KEY`, `SEUR_API_KEY`...), credenciales del SGA de Los Ángeles y del ERP |
+| Frontend | `uis/<app>/.env.local` | `NEXT_PUBLIC_API_URL` (URL base de la API) |
+
+- `core/config.py` es el **único** lugar del backend que lee variables de entorno. El resto del código importa la configuración desde ahí.
+- En el frontend, todo lo que lleva el prefijo `NEXT_PUBLIC_` **termina visible en el navegador**. Por eso en el frontend solo va la URL de la API y **nunca** claves secretas. Las claves de transportistas y bases de datos solo existen en el backend.
+
+---
+
+## 7. Riesgos y Puntos de Atención
+
+| # | Riesgo | Qué puede salir mal en TrackFlow | Cómo lo prevenimos |
+| :--- | :--- | :--- | :--- |
+| 1 | **Lógica de negocio dentro de los routers** | Si alguien escribe el motor de selección de transportistas o las reglas de devoluciones directamente en el endpoint, ese código queda **acoplado a HTTP**: no se puede probar sin levantar el servidor ni reutilizar desde el informe semanal automático. Cambiar una regla obliga a tocar varios endpoints. | Regla de revisión en los PR: un router solo valida, llama a un service y responde. Toda regla va en `services/` y tiene su test en `tests/`. |
+| 2 | **Schemas Pydantic dispersos o duplicados** | Si cada desarrollador define su propio modelo de "envío" en su router, acabamos con 3 versiones distintas del mismo objeto. El frontend recibe campos diferentes según el endpoint, aparecen errores `422` inesperados y `/docs` deja de ser fiable como contrato. | Un único archivo de schemas por dominio en `schemas/`. Separar siempre los schemas de entrada y salida (`ShipmentCreate`, `ShipmentResponse`) de los modelos de persistencia (`models/`). Mantener sincronizados los tipos de `packages/shared/`. |
+| 3 | **Gestión de secretos en dos países** | Hay credenciales de 8 transportistas, de dos SGA y del ERP, repartidas entre Los Ángeles y Zaragoza. **Hoy el `.gitignore` de la raíz no excluye `.env` ni `.venv/`**: un solo `git add .` subiría claves reales a GitHub. También es fácil usar por error la clave de producción de EE. UU. en el entorno de España, o pasar un secreto al frontend con el prefijo `NEXT_PUBLIC_`. | Antes del primer commit del backend, añadir al `.gitignore` las entradas `.env`, `.env.local`, `.venv/`, `__pycache__/` y `*.pyc`. Mantener `.env.example` actualizado. Nombrar las variables por país cuando corresponda (`DHL_US_API_KEY`, `DHL_ES_API_KEY`). Los secretos solo se leen en `core/config.py`. |
+| 4 | **CORS mal configurado** | Con `allow_origins=["*"]` cualquier web externa puede leer datos de clientes y envíos. En el extremo contrario, si olvidamos añadir el dominio del portal público de seguimiento, los destinatarios ven la página rota en producción aunque la API funcione. | Lista blanca de orígenes en `CORS_ORIGINS`, revisada en cada despliegue y cada vez que se crea una app nueva en `uis/`. |
+| 5 | **Importaciones circulares y archivos que crecen sin control** | En un monolito con 9 dominios, `shipment_service` puede necesitar `carrier_scoring_service` y viceversa. Python falla al arrancar (`ImportError`) y el error es difícil de rastrear. Además, `domain_models.py` puede pasar de 500 líneas. | Importaciones absolutas ordenadas según PEP8. Si dos services se necesitan entre sí, se extrae la parte común a un tercer módulo. Dividir cualquier archivo que supere las ~150 líneas. |
+| 6 | **Entornos no reproducibles** | Si alguien instala un paquete con `pip install` en lugar de `uv add`, la dependencia no queda en `pyproject.toml` ni en `uv.lock`. La API funciona en su máquina pero falla en la de un compañero o en el despliegue ("funciona en mi máquina"). | Gestionar dependencias solo con `uv add` y `uv remove`, y subir `pyproject.toml` y `uv.lock` siempre juntos en el mismo PR. Después de cada `git pull`, ejecutar `uv sync`. |
