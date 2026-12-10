@@ -1,7 +1,9 @@
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.routers import health
+from app.routers import health, incidents
 
 app = FastAPI(
     title="TrackFlow Incidents API",
@@ -9,12 +11,19 @@ app = FastAPI(
     version="0.1.0",
 )
 
-# Permite que el frontend (uis/backoffice) consuma la API sin bloqueos de CORS
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
+    allow_origin_regex=r"^https://.*\.app\.github\.dev$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 app.include_router(health.router)
+app.include_router(incidents.router)
