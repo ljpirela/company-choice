@@ -3,3 +3,11 @@ dist/
 repomix-output*
 *.log
 .DS_Store
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# Resultados generados por el analizador
+results.csv
